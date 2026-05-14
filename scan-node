@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# scan-node — discover every Node.js installation on this machine and list each
+# one's globally installed npm packages with name, version, and on-disk
+# location. Also reports alternative global stores (pnpm, yarn, bun, corepack).
+#
+# Covers: PATH-resolved node, Homebrew node, /usr/local/bin/node, all nvm
+# versions, all fnm versions, all volta versions, all asdf nodejs versions,
+# pnpm global store, yarn global, bun global, corepack-managed package
+# managers. De-duplicates by `npm prefix -g` (the global root) so the same
+# install is not scanned twice.
+#
+# Usage:
+#   ./scan-node                # human-readable, grouped by node install
+#   ./scan-node --csv          # machine-readable: source,node,name,version,location
+#   ./scan-node --json         # JSON array, one record per package
+#   ./scan-node --interpreters # only list discovered node binaries, no packages
+#   ./scan-node --help
+
+set -u
+
+FORMAT="text"
+ONLY_INTERPRETERS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --csv) FORMAT="csv" ;;
+    --json) FORMAT="json" ;;
+    --interpreters|--list) ONLY_INTERPRETERS=1 ;;
+    -h|--help)
+      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'scan-node: unknown flag: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ---------- discovery ----------------------------------------------------------
+
+# All discovered binaries — never deduped. Format: "<label>|<path>|<prefix>"
+NODES=()
+# Distinct global prefixes seen so package listing doesn't repeat the same
+# install. A pinned ~/.npmrc prefix collapses nvm/fnm/volta versions onto one
+# shared global.
+SEEN_PREFIXES=""
+
+add_node() {
+  local label="$1" path="$2"
+  [[ -z "$path" ]] && return
+  [[ ! -x "$path" ]] && return
+  # Skip if we already recorded this exact binary (same file via two discovery paths)
+  local resolved
+  resolved="$(cd "$(dirname "$path")" 2>/dev/null && pwd -P)/$(basename "$path")"
+  local entry
+  for entry in "${NODES[@]:-}"; do
+    local existing="${entry#*|}"
+    existing="${existing%%|*}"
+    [[ "$existing" == "$resolved" ]] && return
+  done
+  local npm_bin
+  npm_bin="$(dirname "$path")/npm"
+  local prefix=""
+  if [[ -x "$npm_bin" ]]; then
+    prefix="$("$npm_bin" prefix -g 2>/dev/null || true)"
+  fi
+  if [[ -z "$prefix" ]]; then
+    prefix="$(cd "$(dirname "$path")/.." 2>/dev/null && pwd -P || echo "$path")"
+  fi
+  NODES+=("${label}|${resolved}|${prefix}")
+}
+
+# Decide whether a given prefix has already been listed for packages.
+prefix_seen() {
+  local prefix="$1"
+  case "|${SEEN_PREFIXES}|" in
+    *"|${prefix}|"*) return 0 ;;
+  esac
+  SEEN_PREFIXES="${SEEN_PREFIXES}|${prefix}"
+  return 1
+}
+
+# 1. PATH-resolved
+add_node "path:node" "$(command -v node 2>/dev/null || true)"
+
+# 2. Homebrew (Apple Silicon + Intel prefixes)
+for brew_prefix in /opt/homebrew /usr/local; do
+  for bin in "$brew_prefix"/bin/node "$brew_prefix"/opt/node*/bin/node; do
+    [[ -x "$bin" ]] && add_node "homebrew" "$bin"
+  done
+done
+
+# 3. /usr/local/bin/node (manual install / pkg installer)
+[[ -x "/usr/local/bin/node" ]] && add_node "system" "/usr/local/bin/node"
+
+# 4. nvm versions
+NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+if [[ -d "$NVM_DIR/versions/node" ]]; then
+  for v in "$NVM_DIR"/versions/node/*/bin/node; do
+    [[ -x "$v" ]] || continue
+    vname="$(basename "$(dirname "$(dirname "$v")")")"
+    add_node "nvm:${vname}" "$v"
+  done
+fi
+
+# 5. fnm versions (default + macOS Application Support locations)
+for fnm_root in "$HOME/.fnm/node-versions" "$HOME/Library/Application Support/fnm/node-versions"; do
+  [[ -d "$fnm_root" ]] || continue
+  for v in "$fnm_root"/*/installation/bin/node; do
+    [[ -x "$v" ]] || continue
+    vname="$(basename "$(dirname "$(dirname "$(dirname "$v")")")")"
+    add_node "fnm:${vname}" "$v"
+  done
+done
+
+# 6. volta versions
+if [[ -d "$HOME/.volta/tools/image/node" ]]; then
+  for v in "$HOME"/.volta/tools/image/node/*/bin/node; do
+    [[ -x "$v" ]] || continue
+    vname="$(basename "$(dirname "$(dirname "$v")")")"
+    add_node "volta:${vname}" "$v"
+  done
+fi
+
+# 7. asdf nodejs versions
+ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}"
+if [[ -d "$ASDF_DATA_DIR/installs/nodejs" ]]; then
+  for v in "$ASDF_DATA_DIR"/installs/nodejs/*/bin/node; do
+    [[ -x "$v" ]] || continue
+    vname="$(basename "$(dirname "$(dirname "$v")")")"
+    add_node "asdf:${vname}" "$v"
+  done
+fi
+
+# ---------- emitters ----------------------------------------------------------
+
+# Reads `npm ls -g --depth=0 --json` and emits one row per package.
+# Args: emit_fn label node_path
+list_npm_globals_to() {
+  local sink="$1" label="$2" node_path="$3"
+  local node_bin_dir prefix
+  node_bin_dir="$(dirname "$node_path")"
+  local npm_bin="$node_bin_dir/npm"
+  if [[ ! -x "$npm_bin" ]]; then
+    return 1
+  fi
+  prefix="$("$npm_bin" prefix -g 2>/dev/null)"
+  [[ -z "$prefix" ]] && prefix="$node_bin_dir/.."
+  local location="$prefix/lib/node_modules"
+
+  "$node_path" "$npm_bin" ls -g --depth=0 --json 2>/dev/null \
+    | "$node_path" -e '
+let buf="";
+process.stdin.on("data",c=>buf+=c);
+process.stdin.on("end",()=>{
+  const [mode,label,location] = process.argv.slice(1);
+  let data;
+  try { data = JSON.parse(buf); } catch { return; }
+  const deps = data.dependencies || {};
+  const rows = [];
+  for (const [name,info] of Object.entries(deps)) {
+    rows.push({
+      source: label,
+      name,
+      version: info && info.version ? info.version : "(missing)",
+      location: location + "/" + name,
+    });
+  }
+  if (mode === "text") {
+    for (const r of rows) {
+      process.stdout.write(`  ${r.name.padEnd(48)} ${r.version.padEnd(20)} ${r.location}\n`);
+    }
+  } else if (mode === "csv") {
+    for (const r of rows) {
+      const cells = [r.source, process.argv[4], r.name, r.version, r.location];
+      process.stdout.write(cells.map(c => /[",\n]/.test(c) ? `"${c.replace(/"/g,'"'"'""'"'"')}"` : c).join(",") + "\n");
+    }
+  } else if (mode === "json") {
+    for (const r of rows) {
+      process.stdout.write(JSON.stringify({...r, interpreter: process.argv[4]}) + "\n");
+    }
+  }
+});
+' "$sink" "$label" "$location" "$node_path"
+}
+
+emit_text() {
+  local label="$1" node_path="$2"
+  local nver
+  nver="$("$node_path" --version 2>/dev/null || echo "?")"
+  local prefix
+  prefix="$("$(dirname "$node_path")/npm" prefix -g 2>/dev/null || echo "(no npm)")"
+  printf '\n=== %s — %s ===\n' "$label" "$node_path"
+  printf 'node %s, npm prefix %s\n' "$nver" "$prefix"
+  list_npm_globals_to text "$label" "$node_path" || printf '  (npm not available)\n'
+}
+
+emit_csv() { list_npm_globals_to csv "$1" "$2"; }
+emit_json_chunk() { list_npm_globals_to json "$1" "$2"; }
+
+# ---------- alternative global stores -----------------------------------------
+
+list_pnpm_globals_to() {
+  local sink="$1"
+  command -v pnpm >/dev/null 2>&1 || return 0
+  local pnpm_root
+  pnpm_root="$(pnpm root -g 2>/dev/null)" || return 0
+  [[ -z "$pnpm_root" || ! -d "$pnpm_root" ]] && return 0
+  pnpm ls -g --depth=0 --json 2>/dev/null \
+    | "${NODE_FOR_HELPERS:-node}" -e '
+let buf="";
+process.stdin.on("data",c=>buf+=c);
+process.stdin.on("end",()=>{
+  const [mode,location] = process.argv.slice(1);
+  let arr;
+  try { arr = JSON.parse(buf); } catch { return; }
+  if (!Array.isArray(arr)) arr = [arr];
+  const rows = [];
+  for (const block of arr) {
+    const deps = (block && block.dependencies) || {};
+    for (const [name,info] of Object.entries(deps)) {
+      rows.push({
+        source: "pnpm:global",
+        name,
+        version: (info && info.version) || "(missing)",
+        location: location + "/" + name,
+      });
+    }
+  }
+  if (mode === "text") {
+    for (const r of rows) process.stdout.write(`  ${r.name.padEnd(48)} ${r.version.padEnd(20)} ${r.location}\n`);
+  } else if (mode === "csv") {
+    for (const r of rows) {
+      const cells = [r.source, "pnpm", r.name, r.version, r.location];
+      process.stdout.write(cells.map(c => /[",\n]/.test(c) ? `"${c.replace(/"/g,'"'"'""'"'"')}"` : c).join(",") + "\n");
+    }
+  } else if (mode === "json") {
+    for (const r of rows) process.stdout.write(JSON.stringify({...r, interpreter: "pnpm"}) + "\n");
+  }
+});
+' "$sink" "$pnpm_root"
+}
+
+list_yarn_globals_to() {
+  local sink="$1"
+  command -v yarn >/dev/null 2>&1 || return 0
+  # `yarn global list --json` (Classic) emits NDJSON; Berry doesn't ship a
+  # global concept, so this is best-effort.
+  local yarn_dir
+  yarn_dir="$(yarn global dir 2>/dev/null || true)"
+  [[ -z "$yarn_dir" ]] && return 0
+  yarn global list --depth=0 --json 2>/dev/null \
+    | "${NODE_FOR_HELPERS:-node}" -e '
+let buf="";
+process.stdin.on("data",c=>buf+=c);
+process.stdin.on("end",()=>{
+  const [mode,location] = process.argv.slice(1);
+  const rows = [];
+  for (const line of buf.split("\n")) {
+    if (!line.trim()) continue;
+    let obj; try { obj = JSON.parse(line); } catch { continue; }
+    if (obj.type !== "info" || typeof obj.data !== "string") continue;
+    const m = obj.data.match(/"([^@"]+)@([^"]+)" has been installed/);
+    if (!m) continue;
+    rows.push({ source: "yarn:global", name: m[1], version: m[2], location: location + "/node_modules/" + m[1] });
+  }
+  if (mode === "text") {
+    for (const r of rows) process.stdout.write(`  ${r.name.padEnd(48)} ${r.version.padEnd(20)} ${r.location}\n`);
+  } else if (mode === "csv") {
+    for (const r of rows) {
+      const cells = [r.source, "yarn", r.name, r.version, r.location];
+      process.stdout.write(cells.map(c => /[",\n]/.test(c) ? `"${c.replace(/"/g,'"'"'""'"'"')}"` : c).join(",") + "\n");
+    }
+  } else if (mode === "json") {
+    for (const r of rows) process.stdout.write(JSON.stringify({...r, interpreter: "yarn"}) + "\n");
+  }
+});
+' "$sink" "$yarn_dir"
+}
+
+list_bun_globals_to() {
+  local sink="$1"
+  command -v bun >/dev/null 2>&1 || return 0
+  local bun_root="$HOME/.bun/install/global"
+  [[ ! -d "$bun_root/node_modules" ]] && return 0
+  # bun stores globals in a flat node_modules; read package.json files directly
+  "${NODE_FOR_HELPERS:-node}" -e '
+const fs = require("fs"), path = require("path");
+const [mode, root] = process.argv.slice(1);
+const nm = path.join(root, "node_modules");
+let rows = [];
+function walk(dir, scope) {
+  for (const ent of fs.readdirSync(dir, {withFileTypes:true})) {
+    if (!ent.isDirectory()) continue;
+    if (ent.name.startsWith("@") && !scope) { walk(path.join(dir, ent.name), ent.name); continue; }
+    const pkgDir = path.join(dir, ent.name);
+    const pj = path.join(pkgDir, "package.json");
+    if (!fs.existsSync(pj)) continue;
+    try {
+      const j = JSON.parse(fs.readFileSync(pj, "utf8"));
+      rows.push({ source: "bun:global", name: scope ? `${scope}/${ent.name}` : ent.name, version: j.version || "(missing)", location: pkgDir });
+    } catch {}
+  }
+}
+walk(nm, null);
+if (mode === "text") {
+  for (const r of rows) process.stdout.write(`  ${r.name.padEnd(48)} ${r.version.padEnd(20)} ${r.location}\n`);
+} else if (mode === "csv") {
+  for (const r of rows) {
+    const cells = [r.source, "bun", r.name, r.version, r.location];
+    process.stdout.write(cells.map(c => /[",\n]/.test(c) ? `"${c.replace(/"/g,'"'"'""'"'"')}"` : c).join(",") + "\n");
+  }
+} else if (mode === "json") {
+  for (const r of rows) process.stdout.write(JSON.stringify({...r, interpreter: "bun"}) + "\n");
+}
+' "$sink" "$bun_root"
+}
+
+# ---------- run ---------------------------------------------------------------
+
+if [[ ${#NODES[@]} -eq 0 ]]; then
+  printf 'scan-node: no Node.js installations discovered\n' >&2
+  # Still try alt stores in case pnpm/bun are present without node
+fi
+
+# Pick a node binary for the helper inline scripts
+if [[ ${#NODES[@]} -gt 0 ]]; then
+  first_entry="${NODES[0]}"
+  rest="${first_entry#*|}"
+  NODE_FOR_HELPERS="${rest%%|*}"
+else
+  NODE_FOR_HELPERS="$(command -v node 2>/dev/null || echo node)"
+fi
+export NODE_FOR_HELPERS
+
+split_entry() {
+  local entry="$1"
+  E_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  E_PATH="${rest%%|*}"
+  E_PREFIX="${rest#*|}"
+}
+
+if [[ "$ONLY_INTERPRETERS" -eq 1 ]]; then
+  for entry in "${NODES[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_entry "$entry"
+    printf '%-32s %-72s prefix=%s\n' "$E_LABEL" "$E_PATH" "$E_PREFIX"
+  done
+  command -v pnpm >/dev/null 2>&1 && printf '%-32s %s\n' "pnpm:global" "$(command -v pnpm)"
+  command -v yarn >/dev/null 2>&1 && printf '%-32s %s\n' "yarn:global" "$(command -v yarn)"
+  command -v bun  >/dev/null 2>&1 && printf '%-32s %s\n' "bun:global"  "$(command -v bun)"
+  exit 0
+fi
+
+case "$FORMAT" in
+  text)
+    printf 'scan-node: discovered %d Node.js install(s); listing each unique global prefix once\n' "${#NODES[@]}"
+    for entry in "${NODES[@]:-}"; do
+      [[ -z "$entry" ]] && continue
+      split_entry "$entry"
+      if prefix_seen "$E_PREFIX"; then
+        printf '\n--- %s — %s (shares global prefix; skipping)\n' "$E_LABEL" "$E_PATH"
+        continue
+      fi
+      emit_text "$E_LABEL" "$E_PATH"
+    done
+    if command -v pnpm >/dev/null 2>&1; then
+      printf '\n=== pnpm:global — %s ===\n' "$(command -v pnpm)"
+      printf 'pnpm %s, root %s\n' "$(pnpm --version 2>/dev/null)" "$(pnpm root -g 2>/dev/null)"
+      list_pnpm_globals_to text
+    fi
+    if command -v yarn >/dev/null 2>&1; then
+      printf '\n=== yarn:global — %s ===\n' "$(command -v yarn)"
+      list_yarn_globals_to text
+    fi
+    if command -v bun >/dev/null 2>&1; then
+      printf '\n=== bun:global — %s ===\n' "$(command -v bun)"
+      list_bun_globals_to text
+    fi
+    if command -v corepack >/dev/null 2>&1; then
+      printf '\n=== corepack ===\n'
+      printf 'corepack %s (manages package managers; use `corepack enable` for pnpm/yarn shims)\n' "$(corepack --version 2>/dev/null)"
+    fi
+    ;;
+  csv)
+    printf 'source,interpreter,name,version,location\n'
+    for entry in "${NODES[@]:-}"; do
+      [[ -z "$entry" ]] && continue
+      split_entry "$entry"
+      prefix_seen "$E_PREFIX" && continue
+      emit_csv "$E_LABEL" "$E_PATH"
+    done
+    list_pnpm_globals_to csv
+    list_yarn_globals_to csv
+    list_bun_globals_to  csv
+    ;;
+  json)
+    {
+      for entry in "${NODES[@]:-}"; do
+        [[ -z "$entry" ]] && continue
+        split_entry "$entry"
+        prefix_seen "$E_PREFIX" && continue
+        emit_json_chunk "$E_LABEL" "$E_PATH"
+      done
+      list_pnpm_globals_to json
+      list_yarn_globals_to json
+      list_bun_globals_to  json
+    } | "$NODE_FOR_HELPERS" -e '
+let buf="";
+process.stdin.on("data",c=>buf+=c);
+process.stdin.on("end",()=>{
+  const lines = buf.split("\n").map(s=>s.trim()).filter(Boolean);
+  if (!lines.length) { process.stdout.write("[]\n"); return; }
+  process.stdout.write("[\n  " + lines.join(",\n  ") + "\n]\n");
+});
+'
+    ;;
+esac

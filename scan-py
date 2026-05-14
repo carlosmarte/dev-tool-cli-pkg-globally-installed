@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# scan-py — discover every Python interpreter on this machine and list each
+# one's installed packages with name, version, and on-disk location.
+#
+# Covers: system python, /usr/bin python, Homebrew python, Anaconda base + envs,
+# pyenv versions + virtualenvs, pipx, and any python on PATH. De-duplicates by
+# resolved interpreter path so the same env is not scanned twice.
+#
+# Usage:
+#   ./scan-py                # human-readable, grouped by interpreter
+#   ./scan-py --csv          # machine-readable: source,interpreter,name,version,location
+#   ./scan-py --json         # JSON array, one record per package
+#   ./scan-py --interpreters # only list the discovered interpreters, no packages
+#   ./scan-py --help
+
+set -u
+
+FORMAT="text"
+ONLY_INTERPRETERS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --csv) FORMAT="csv" ;;
+    --json) FORMAT="json" ;;
+    --interpreters|--list) ONLY_INTERPRETERS=1 ;;
+    -h|--help)
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'scan-py: unknown flag: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ---------- discovery ----------------------------------------------------------
+
+# Each entry: "<source-label>|<interpreter-path>"
+INTERPRETERS=()
+
+add_interp() {
+  local label="$1" path="$2"
+  [[ -z "$path" ]] && return
+  [[ ! -x "$path" ]] && return
+  # De-dup by sys.prefix, not the resolved binary — pyenv virtualenvs share
+  # the parent interpreter symlink but each has its own site-packages.
+  local prefix
+  prefix="$("$path" -c 'import os,sys;print(os.path.realpath(sys.prefix))' 2>/dev/null)"
+  [[ -z "$prefix" ]] && prefix="$path"
+  local entry
+  for entry in "${INTERPRETERS[@]:-}"; do
+    [[ "${entry##*|}" == "$prefix" ]] && return
+  done
+  INTERPRETERS+=("${label}|${path}|${prefix}")
+}
+
+# 1. PATH-resolved
+add_interp "path:python"  "$(command -v python  2>/dev/null || true)"
+add_interp "path:python3" "$(command -v python3 2>/dev/null || true)"
+
+# 2. System / Apple
+add_interp "system" "/usr/bin/python3"
+
+# 3. Homebrew (Apple Silicon + Intel prefixes)
+for prefix in /opt/homebrew /usr/local; do
+  for bin in "$prefix"/bin/python3 "$prefix"/bin/python3.[0-9] "$prefix"/bin/python3.[0-9][0-9]; do
+    [[ -x "$bin" ]] && add_interp "homebrew" "$bin"
+  done
+done
+
+# 4. Anaconda / Miniconda base + envs
+for conda_root in /opt/anaconda3 /opt/miniconda3 "$HOME/anaconda3" "$HOME/miniconda3" "$HOME/opt/anaconda3" "$HOME/opt/miniconda3"; do
+  [[ -x "$conda_root/bin/python" ]] && add_interp "conda:base" "$conda_root/bin/python"
+  if [[ -d "$conda_root/envs" ]]; then
+    for env in "$conda_root"/envs/*/bin/python; do
+      [[ -x "$env" ]] || continue
+      local_name="$(basename "$(dirname "$(dirname "$env")")")"
+      add_interp "conda:${local_name}" "$env"
+    done
+  fi
+done
+
+# 5. pyenv versions + virtualenvs
+PYENV_ROOT="${PYENV_ROOT:-$HOME/.pyenv}"
+if [[ -d "$PYENV_ROOT/versions" ]]; then
+  for v in "$PYENV_ROOT"/versions/*/bin/python; do
+    [[ -x "$v" ]] || continue
+    vname="$(basename "$(dirname "$(dirname "$v")")")"
+    add_interp "pyenv:${vname}" "$v"
+  done
+  # virtualenvs live under .pyenv/versions/<X.Y.Z>/envs/<name>/bin/python
+  for v in "$PYENV_ROOT"/versions/*/envs/*/bin/python; do
+    [[ -x "$v" ]] || continue
+    envname="$(basename "$(dirname "$(dirname "$v")")")"
+    parent="$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$v")")")")")"
+    add_interp "pyenv-venv:${parent}/${envname}" "$v"
+  done
+fi
+
+# 6. pipx (its own venv if installed; also report packages it manages)
+if command -v pipx >/dev/null 2>&1; then
+  pipx_python="$(pipx environment --value PIPX_DEFAULT_PYTHON 2>/dev/null || echo "")"
+  add_interp "pipx" "$pipx_python"
+fi
+
+# ---------- emitters ----------------------------------------------------------
+
+emit_text() {
+  local label="$1" interp="$2"
+  printf '\n=== %s — %s ===\n' "$label" "$interp"
+  local pyver
+  pyver="$("$interp" -c 'import sys;print(sys.version.split()[0])' 2>/dev/null || echo "?")"
+  printf 'python %s\n' "$pyver"
+  if ! "$interp" -m pip --version >/dev/null 2>&1; then
+    printf '  (pip not available)\n'
+    return
+  fi
+  # `pip list -v` columns: Package Version Location Installer
+  "$interp" -m pip list -v --disable-pip-version-check 2>/dev/null \
+    | sed 's/^/  /'
+}
+
+emit_csv() {
+  local label="$1" interp="$2"
+  if ! "$interp" -m pip --version >/dev/null 2>&1; then return; fi
+  "$interp" -m pip list -v --disable-pip-version-check --format=json 2>/dev/null \
+    | "$interp" -c '
+import json,sys,csv
+label,interp = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+w = csv.writer(sys.stdout)
+for p in data:
+    w.writerow([label, interp, p.get("name",""), p.get("version",""), p.get("location","")])
+' "$label" "$interp"
+}
+
+emit_json_chunk() {
+  local label="$1" interp="$2"
+  if ! "$interp" -m pip --version >/dev/null 2>&1; then return; fi
+  "$interp" -m pip list -v --disable-pip-version-check --format=json 2>/dev/null \
+    | "$interp" -c '
+import json,sys
+label,interp = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+for p in data:
+    print(json.dumps({
+        "source": label,
+        "interpreter": interp,
+        "name": p.get("name"),
+        "version": p.get("version"),
+        "location": p.get("location"),
+    }))
+' "$label" "$interp"
+}
+
+# ---------- run ---------------------------------------------------------------
+
+if [[ ${#INTERPRETERS[@]} -eq 0 ]]; then
+  printf 'scan-py: no Python interpreters discovered\n' >&2
+  exit 1
+fi
+
+split_entry() {
+  # Sets globals: E_LABEL, E_PATH, E_PREFIX from "label|path|prefix"
+  local entry="$1"
+  E_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  E_PATH="${rest%%|*}"
+  E_PREFIX="${rest#*|}"
+}
+
+if [[ "$ONLY_INTERPRETERS" -eq 1 ]]; then
+  for entry in "${INTERPRETERS[@]}"; do
+    split_entry "$entry"
+    printf '%-32s %s\n' "$E_LABEL" "$E_PATH"
+  done
+  exit 0
+fi
+
+case "$FORMAT" in
+  text)
+    printf 'scan-py: discovered %d Python interpreter(s)\n' "${#INTERPRETERS[@]}"
+    for entry in "${INTERPRETERS[@]}"; do
+      split_entry "$entry"
+      emit_text "$E_LABEL" "$E_PATH"
+    done
+    if command -v pipx >/dev/null 2>&1; then
+      printf '\n=== pipx packages (managed venvs) ===\n'
+      pipx list --short 2>/dev/null | sed 's/^/  /' || printf '  (pipx list failed)\n'
+    fi
+    ;;
+  csv)
+    printf 'source,interpreter,name,version,location\n'
+    for entry in "${INTERPRETERS[@]}"; do
+      split_entry "$entry"
+      emit_csv "$E_LABEL" "$E_PATH"
+    done
+    ;;
+  json)
+    printf '['
+    first=1
+    for entry in "${INTERPRETERS[@]}"; do
+      split_entry "$entry"
+      while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        if [[ $first -eq 1 ]]; then first=0; else printf ','; fi
+        printf '\n  %s' "$line"
+      done < <(emit_json_chunk "$E_LABEL" "$E_PATH")
+    done
+    printf '\n]\n'
+    ;;
+esac

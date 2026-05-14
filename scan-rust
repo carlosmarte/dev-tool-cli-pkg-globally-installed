@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# scan-rust — discover every Rust toolchain on this machine and list every
+# globally installed crate, rustup component, cross-compile target, and
+# cached registry crate with name, version, and on-disk location.
+#
+# Rust's "global package" surface has four parallel parts, mirrored here:
+#   1. Toolchains            — rustup-managed (plus asdf/brew if present),
+#                              identified by channel-host triple
+#   2. Cargo-installed crates— `cargo install`-ed binaries tracked in
+#                              ~/.cargo/.crates2.json
+#   3. Rustup components/targets — rustfmt/clippy/rust-src/rust-std-* and
+#                              cross-compile targets, per toolchain
+#   4. Registry crate cache  — ~/.cargo/registry/cache/<index>/*.crate
+#
+# Usage:
+#   ./scan-rust                  # human-readable, all four surfaces
+#   ./scan-rust --no-artifacts   # skip the registry cache walk
+#   ./scan-rust --toolchains-only# only toolchains, no crates/components/cache
+#   ./scan-rust --csv            # source,interpreter,name,version,location
+#   ./scan-rust --json           # JSON array, one record per item
+#   ./scan-rust --interpreters   # only list discovered toolchains, no packages
+#   ./scan-rust --help
+
+set -u
+
+FORMAT="text"
+ONLY_INTERPRETERS=0
+INCLUDE_ARTIFACTS=1
+TOOLCHAINS_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --csv) FORMAT="csv" ;;
+    --json) FORMAT="json" ;;
+    --interpreters|--list) ONLY_INTERPRETERS=1 ;;
+    --no-artifacts) INCLUDE_ARTIFACTS=0 ;;
+    --toolchains-only) TOOLCHAINS_ONLY=1; INCLUDE_ARTIFACTS=0 ;;
+    -h|--help)
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'scan-rust: unknown flag: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+
+# ---------- toolchain discovery ----------------------------------------------
+
+# Each entry: "<source-label>|<rustc-path>|<toolchain-name>|<version>"
+TOOLCHAINS=()
+
+probe_rustc_version() {
+  local rustc_bin="$1"
+  [[ -x "$rustc_bin" ]] || return
+  "$rustc_bin" --version 2>/dev/null \
+    | awk '{print $2}'
+}
+
+add_toolchain() {
+  local label="$1" rustc_path="$2" name="$3"
+  [[ -z "$rustc_path" || ! -x "$rustc_path" ]] && return
+  local resolved
+  resolved="$(cd "$(dirname "$rustc_path")" 2>/dev/null && pwd -P)/$(basename "$rustc_path")"
+  local entry
+  for entry in "${TOOLCHAINS[@]:-}"; do
+    local existing="${entry#*|}"
+    existing="${existing%%|*}"
+    [[ "$existing" == "$resolved" ]] && return
+  done
+  local version
+  version="$(probe_rustc_version "$resolved")"
+  [[ -z "$version" ]] && version="?"
+  TOOLCHAINS+=("${label}|${resolved}|${name}|${version}")
+}
+
+# 1. rustup-managed toolchains
+if [[ -d "$RUSTUP_HOME/toolchains" ]]; then
+  for t in "$RUSTUP_HOME"/toolchains/*/bin/rustc; do
+    [[ -x "$t" ]] || continue
+    name="$(basename "$(dirname "$(dirname "$t")")")"
+    add_toolchain "rustup:${name}" "$t" "$name"
+  done
+fi
+
+# 2. asdf rust
+ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}"
+if [[ -d "$ASDF_DATA_DIR/installs/rust" ]]; then
+  for t in "$ASDF_DATA_DIR"/installs/rust/*/bin/rustc; do
+    [[ -x "$t" ]] || continue
+    name="$(basename "$(dirname "$(dirname "$t")")")"
+    add_toolchain "asdf:${name}" "$t" "$name"
+  done
+fi
+
+# 3. Homebrew rust (formula installs at <prefix>/opt/rust/bin/rustc)
+for prefix in /opt/homebrew /usr/local; do
+  for t in "$prefix"/opt/rust/bin/rustc "$prefix"/bin/rustc; do
+    [[ -x "$t" ]] && add_toolchain "homebrew" "$t" "homebrew"
+  done
+done
+
+# 4. PATH-resolved rustc — but only if it's NOT a rustup proxy. The proxy at
+# $CARGO_HOME/bin/rustc dispatches to whichever toolchain is currently active,
+# so it would otherwise show as a phantom extra toolchain.
+path_rustc="$(command -v rustc 2>/dev/null || true)"
+if [[ -n "$path_rustc" ]]; then
+  resolved_path_rustc="$(cd "$(dirname "$path_rustc")" 2>/dev/null && pwd -P)/$(basename "$path_rustc")"
+  cargo_bin_resolved="$(cd "$CARGO_HOME/bin" 2>/dev/null && pwd -P || echo "$CARGO_HOME/bin")"
+  if [[ "$resolved_path_rustc" != "$cargo_bin_resolved/rustc" || ${#TOOLCHAINS[@]} -eq 0 ]]; then
+    add_toolchain "path:rustc" "$path_rustc" "path"
+  fi
+fi
+
+# ---------- cargo-installed crates --------------------------------------------
+
+# Parse ~/.cargo/.crates2.json. Each install key is formatted as:
+#   "<crate-name> <version> (<source-spec>)"
+# Bins live in $CARGO_HOME/bin/<bin-name>.
+list_cargo_installs() {
+  local crates_json="$CARGO_HOME/.crates2.json"
+  [[ -f "$crates_json" ]] || return
+  # awk is fine here — the file is small JSON with one install per line region.
+  # Use python3 if available (more robust); fall back to awk-grep.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$crates_json" "$CARGO_HOME/bin" <<'PY'
+import json, sys, os, re
+path, bin_dir = sys.argv[1], sys.argv[2]
+with open(path) as f:
+    data = json.load(f)
+installs = data.get("installs", {})
+key_re = re.compile(r'^(\S+)\s+(\S+)\s+\((.*)\)$')
+for key, info in installs.items():
+    m = key_re.match(key)
+    if not m:
+        continue
+    name, version, source = m.group(1), m.group(2), m.group(3)
+    bins = info.get("bins", [])
+    # One row per installed binary; "location" points to the on-disk binary.
+    if not bins:
+        print(f"cargo:install\t{name}\t{version}\t{source}")
+        continue
+    for b in bins:
+        bin_path = os.path.join(bin_dir, b)
+        print(f"cargo:install\t{name}\t{version}\t{bin_path}")
+PY
+  else
+    printf 'scan-rust: python3 missing, cannot parse %s\n' "$crates_json" >&2
+  fi
+}
+
+# ---------- rustup components / targets ---------------------------------------
+
+list_rustup_components_targets() {
+  command -v rustup >/dev/null 2>&1 || return
+  # For each rustup-managed toolchain
+  while IFS= read -r tc; do
+    [[ -z "$tc" ]] && continue
+    # Strip trailing " (active, default)" markers
+    name="$(printf '%s' "$tc" | awk '{print $1}')"
+    [[ -z "$name" ]] && continue
+    toolchain_root="$RUSTUP_HOME/toolchains/$name"
+    [[ -d "$toolchain_root" ]] || continue
+    while IFS= read -r c; do
+      [[ -z "$c" ]] && continue
+      printf 'rustup:component\t%s\t%s\t%s\n' "$c" "$name" "$toolchain_root"
+    done < <(rustup component list --installed --toolchain "$name" 2>/dev/null)
+    while IFS= read -r t; do
+      [[ -z "$t" ]] && continue
+      printf 'rustup:target\t%s\t%s\t%s\n' "$t" "$name" "$toolchain_root/lib/rustlib/$t"
+    done < <(rustup target list --installed --toolchain "$name" 2>/dev/null)
+  done < <(rustup toolchain list 2>/dev/null)
+}
+
+# ---------- registry artifact cache -------------------------------------------
+
+# Walk ~/.cargo/registry/cache/<registry>/*.crate. Filename shape:
+#   <crate-name>-<version>.crate
+# Crate names can contain hyphens; the version is the trailing component
+# matching a semver-ish prefix.
+list_registry_cache() {
+  local cache_root="$CARGO_HOME/registry/cache"
+  [[ -d "$cache_root" ]] || return
+  find "$cache_root" -name '*.crate' -type f 2>/dev/null | while IFS= read -r crate; do
+    local base="${crate##*/}"
+    base="${base%.crate}"
+    # Split on the last "-" before a digit: regex-style with bash globbing
+    # Simple approach: use sed to capture <name>-<version>
+    local name version
+    name="$(printf '%s' "$base" | sed -E 's/-[0-9][^-]*([-][^-]+)*$//')"
+    version="${base#${name}-}"
+    [[ -z "$name" || "$name" == "$base" ]] && { name="$base"; version="?"; }
+    printf 'cargo:cache\t%s\t%s\t%s\n' "$name" "$version" "$crate"
+  done
+}
+
+# ---------- format converters -------------------------------------------------
+
+# Each emitter above writes TSV: source\tname\tversion\tlocation
+# Convert TSV to the requested format. For toolchains we have a parallel emitter.
+
+emit_artifacts() {
+  local mode="$1"
+  case "$mode" in
+    text)
+      awk -F'\t' '{ printf "  %-52s %-20s %s\n", $2, $3, $4 }'
+      ;;
+    csv)
+      awk -F'\t' 'BEGIN{OFS=","} {
+        for (i=1; i<=NF; i++) {
+          if ($i ~ /[",\n]/) { gsub(/"/,"\"\"",$i); $i="\""$i"\"" }
+        }
+        print $1, "", $2, $3, $4
+      }'
+      ;;
+    json)
+      awk -F'\t' '{
+        for (i=1;i<=NF;i++) { gsub(/\\/,"\\\\",$i); gsub(/"/,"\\\"",$i) }
+        printf "{\"source\":\"%s\",\"interpreter\":\"\",\"name\":\"%s\",\"version\":\"%s\",\"location\":\"%s\"}\n", $1, $2, $3, $4
+      }'
+      ;;
+  esac
+}
+
+# ---------- toolchain emitters ------------------------------------------------
+
+split_tc() {
+  local entry="$1"
+  TC_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  TC_PATH="${rest%%|*}"; rest="${rest#*|}"
+  TC_NAME="${rest%%|*}"
+  TC_VERSION="${rest#*|}"
+}
+
+emit_tc_text() {
+  printf '\n=== Rust toolchains (%d) ===\n' "${#TOOLCHAINS[@]}"
+  for entry in "${TOOLCHAINS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_tc "$entry"
+    printf '  %-32s %-12s %-40s %s\n' "$TC_LABEL" "$TC_VERSION" "$TC_NAME" "$TC_PATH"
+  done
+}
+
+emit_tc_csv() {
+  for entry in "${TOOLCHAINS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_tc "$entry"
+    printf '%s,%s,toolchain:%s,%s,%s\n' "$TC_LABEL" "$TC_PATH" "$TC_NAME" "$TC_VERSION" "$TC_PATH"
+  done
+}
+
+emit_tc_json() {
+  for entry in "${TOOLCHAINS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_tc "$entry"
+    printf '{"source":"%s","interpreter":"%s","name":"toolchain:%s","version":"%s","location":"%s"}\n' \
+      "$TC_LABEL" "$TC_PATH" "$TC_NAME" "$TC_VERSION" "$TC_PATH"
+  done
+}
+
+# ---------- run ---------------------------------------------------------------
+
+if [[ "$ONLY_INTERPRETERS" -eq 1 ]]; then
+  for entry in "${TOOLCHAINS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_tc "$entry"
+    printf '%-32s %-12s %-40s %s\n' "$TC_LABEL" "$TC_VERSION" "$TC_NAME" "$TC_PATH"
+  done
+  exit 0
+fi
+
+case "$FORMAT" in
+  text)
+    printf 'scan-rust: %d toolchain(s); cargo home %s\n' "${#TOOLCHAINS[@]}" "$CARGO_HOME"
+    emit_tc_text
+    [[ "$TOOLCHAINS_ONLY" -eq 1 ]] && exit 0
+
+    if [[ -f "$CARGO_HOME/.crates2.json" ]]; then
+      printf '\n=== cargo install (tracked in %s/.crates2.json) ===\n' "$CARGO_HOME"
+      list_cargo_installs | sort | emit_artifacts text
+    fi
+
+    if command -v rustup >/dev/null 2>&1; then
+      printf '\n=== rustup components & targets ===\n'
+      list_rustup_components_targets | sort | emit_artifacts text
+    fi
+
+    if [[ "$INCLUDE_ARTIFACTS" -eq 1 && -d "$CARGO_HOME/registry/cache" ]]; then
+      printf '\n=== cargo registry cache — %s ===\n' "$CARGO_HOME/registry/cache"
+      list_registry_cache | sort | emit_artifacts text
+    fi
+    ;;
+  csv)
+    printf 'source,interpreter,name,version,location\n'
+    emit_tc_csv
+    [[ "$TOOLCHAINS_ONLY" -eq 1 ]] && exit 0
+    list_cargo_installs | emit_artifacts csv
+    list_rustup_components_targets | emit_artifacts csv
+    [[ "$INCLUDE_ARTIFACTS" -eq 1 ]] && list_registry_cache | emit_artifacts csv
+    ;;
+  json)
+    {
+      emit_tc_json
+      if [[ "$TOOLCHAINS_ONLY" -eq 0 ]]; then
+        list_cargo_installs | emit_artifacts json
+        list_rustup_components_targets | emit_artifacts json
+        [[ "$INCLUDE_ARTIFACTS" -eq 1 ]] && list_registry_cache | emit_artifacts json
+      fi
+    } | awk 'BEGIN{print "["; first=1}
+             NF { if (!first) print ","; printf "  %s", $0; first=0 }
+             END{ print "\n]" }'
+    ;;
+esac

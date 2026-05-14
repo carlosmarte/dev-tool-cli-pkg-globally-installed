@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# scan-java — discover every Java/JVM installation on this machine and list
+# every cached artifact and JVM-language CLI tool with name, version, and
+# on-disk location.
+#
+# Java has no single "global package" surface like pip/npm, so this tool
+# reports four parallel surfaces:
+#   1. JDKs            — installed JVMs with version, vendor, and JAVA_HOME
+#   2. JVM CLI tools   — SDKMAN candidates, Homebrew JVM formulas, jbang,
+#                        coursier-installed apps, jenv-managed JDKs
+#   3. Maven artifacts — every artifact cached under ~/.m2/repository
+#   4. Gradle artifacts— every artifact cached under
+#                        ~/.gradle/caches/modules-2/files-2.1
+#
+# Usage:
+#   ./scan-java                # human-readable, all four surfaces
+#   ./scan-java --no-artifacts # JDKs + tools only, skip the artifact caches
+#   ./scan-java --jdks-only    # only JDK installations
+#   ./scan-java --csv          # source,interpreter,name,version,location
+#   ./scan-java --json         # JSON array, one record per item
+#   ./scan-java --interpreters # only list discovered JDK homes, no packages
+#   ./scan-java --help
+
+set -u
+
+FORMAT="text"
+ONLY_INTERPRETERS=0
+INCLUDE_ARTIFACTS=1
+JDKS_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --csv) FORMAT="csv" ;;
+    --json) FORMAT="json" ;;
+    --interpreters|--list) ONLY_INTERPRETERS=1 ;;
+    --no-artifacts) INCLUDE_ARTIFACTS=0 ;;
+    --jdks-only) JDKS_ONLY=1; INCLUDE_ARTIFACTS=0 ;;
+    -h|--help)
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'scan-java: unknown flag: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ---------- JDK discovery -----------------------------------------------------
+
+# Each entry: "<source-label>|<JAVA_HOME>|<version>|<vendor>"
+JDKS=()
+
+read_release_field() {
+  # Read a key=value field from a JDK's $JAVA_HOME/release file, stripping quotes
+  local home="$1" key="$2"
+  [[ -f "$home/release" ]] || return
+  awk -F= -v k="$key" '$1==k { gsub(/"/,"",$2); print $2; exit }' "$home/release" 2>/dev/null
+}
+
+add_jdk() {
+  local label="$1" home="$2"
+  [[ -z "$home" || ! -d "$home" ]] && return
+  # Resolve so symlinked aliases collapse
+  local resolved
+  resolved="$(cd "$home" 2>/dev/null && pwd -P)" || return
+  local entry
+  for entry in "${JDKS[@]:-}"; do
+    local existing="${entry#*|}"
+    existing="${existing%%|*}"
+    [[ "$existing" == "$resolved" ]] && return
+  done
+  local version vendor
+  version="$(read_release_field "$resolved" JAVA_VERSION)"
+  vendor="$(read_release_field "$resolved"  IMPLEMENTOR)"
+  [[ -z "$version" && -x "$resolved/bin/java" ]] && \
+    version="$("$resolved/bin/java" -version 2>&1 | head -1 | sed -E 's/^[^"]*"([^"]+)".*/\1/')"
+  [[ -z "$version" ]] && version="?"
+  [[ -z "$vendor"  ]] && vendor="?"
+  JDKS+=("${label}|${resolved}|${version}|${vendor}")
+}
+
+# 1. macOS standard location
+if [[ -d /Library/Java/JavaVirtualMachines ]]; then
+  for j in /Library/Java/JavaVirtualMachines/*/Contents/Home; do
+    [[ -d "$j" ]] && add_jdk "system" "$j"
+  done
+fi
+
+# 2. /usr/libexec/java_home (covers Apple/Oracle plug-in registrations)
+if [[ -x /usr/libexec/java_home ]]; then
+  default_home="$(/usr/libexec/java_home 2>/dev/null || true)"
+  [[ -n "$default_home" ]] && add_jdk "java_home:default" "$default_home"
+fi
+
+# 3. SDKMAN candidates
+if [[ -d "$HOME/.sdkman/candidates/java" ]]; then
+  for j in "$HOME"/.sdkman/candidates/java/*; do
+    [[ -d "$j" && "$(basename "$j")" != "current" ]] && add_jdk "sdkman:$(basename "$j")" "$j"
+  done
+fi
+
+# 4. jenv-managed
+if [[ -d "$HOME/.jenv/versions" ]]; then
+  for j in "$HOME"/.jenv/versions/*; do
+    [[ -d "$j" ]] && add_jdk "jenv:$(basename "$j")" "$j"
+  done
+fi
+
+# 5. jabba
+if [[ -d "$HOME/.jabba/jdk" ]]; then
+  for j in "$HOME"/.jabba/jdk/*; do
+    [[ -d "$j" ]] && add_jdk "jabba:$(basename "$j")" "$j"
+  done
+fi
+
+# 6. asdf java
+ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}"
+if [[ -d "$ASDF_DATA_DIR/installs/java" ]]; then
+  for j in "$ASDF_DATA_DIR"/installs/java/*; do
+    [[ -d "$j" ]] && add_jdk "asdf:$(basename "$j")" "$j"
+  done
+fi
+
+# 7. Homebrew openjdk + casks
+for prefix in /opt/homebrew /usr/local; do
+  for j in "$prefix"/opt/openjdk*/libexec/openjdk.jdk/Contents/Home \
+           "$prefix"/opt/openjdk*/libexec/jdk*.jdk/Contents/Home; do
+    [[ -d "$j" ]] && add_jdk "homebrew" "$j"
+  done
+done
+
+# 8. JAVA_HOME env (whatever the user has set right now)
+[[ -n "${JAVA_HOME:-}" ]] && add_jdk "env:JAVA_HOME" "$JAVA_HOME"
+
+# ---------- JVM CLI tool discovery --------------------------------------------
+
+# Each entry: "<source-label>|<tool-name>|<version>|<location>"
+JVM_TOOLS=()
+
+add_tool() {
+  JVM_TOOLS+=("$1|$2|$3|$4")
+}
+
+probe_version() {
+  local bin="$1" args="${2:---version}"
+  [[ -x "$bin" ]] || return
+  "$bin" $args 2>&1 | head -1 \
+    | sed -E 's/^[A-Za-z][A-Za-z0-9_-]*[[:space:]]+(version[[:space:]]+)?//; s/^[Vv]?([0-9][^[:space:]]*).*/\1/'
+}
+
+# SDKMAN candidates (kotlin, scala, gradle, maven, sbt, mvnd, jbang, springboot, micronaut, quarkus, etc.)
+if [[ -d "$HOME/.sdkman/candidates" ]]; then
+  for cand_dir in "$HOME"/.sdkman/candidates/*/; do
+    cand="$(basename "$cand_dir")"
+    [[ "$cand" == "java" ]] && continue
+    for ver_dir in "$cand_dir"*/; do
+      ver="$(basename "$ver_dir")"
+      [[ "$ver" == "current" ]] && continue
+      bin="${ver_dir}bin/$cand"
+      [[ -x "$bin" ]] && add_tool "sdkman:$cand" "$cand" "$ver" "$bin"
+    done
+  done
+fi
+
+# Homebrew JVM-language formulas
+if command -v brew >/dev/null 2>&1; then
+  brew_root="$(brew --prefix 2>/dev/null)"
+  for tool in maven gradle kotlin scala sbt jbang coursier mvnd ant groovy clojure leiningen; do
+    bin="$brew_root/bin/$tool"
+    [[ -x "$bin" ]] || continue
+    ver="$(probe_version "$bin")"
+    [[ -z "$ver" ]] && ver="?"
+    add_tool "homebrew" "$tool" "$ver" "$bin"
+  done
+fi
+
+# Coursier installed apps
+for cs_bin_dir in "$HOME/Library/Application Support/Coursier/bin" "$HOME/.local/share/coursier/bin"; do
+  [[ -d "$cs_bin_dir" ]] || continue
+  for bin in "$cs_bin_dir"/*; do
+    [[ -x "$bin" && ! -d "$bin" ]] || continue
+    name="$(basename "$bin")"
+    ver="$(probe_version "$bin")"
+    [[ -z "$ver" ]] && ver="?"
+    add_tool "coursier" "$name" "$ver" "$bin"
+  done
+done
+
+# JBang scripts catalog (best-effort: list files under ~/.jbang/cache/jars by name)
+if [[ -d "$HOME/.jbang/cache/jars" ]]; then
+  for j in "$HOME"/.jbang/cache/jars/*.jar; do
+    [[ -f "$j" ]] || continue
+    add_tool "jbang" "$(basename "$j" .jar)" "(cached)" "$j"
+  done
+fi
+
+# ---------- artifact-cache enumerators ----------------------------------------
+
+# Walk Maven local repo. Path shape:
+#   <repo>/<group-as-slash>/<artifact>/<version>/<artifact>-<version>.pom
+# Stream NDJSON-like rows: "source\tg:a\tversion\tlocation"
+list_maven_artifacts() {
+  local repo="$1"
+  [[ -d "$repo" ]] || return
+  # Find all .pom files; derive group:artifact:version from the path.
+  # The artifact dir holds the version dir as last component; group is everything above.
+  find "$repo" -name '*.pom' -type f 2>/dev/null | while IFS= read -r pom; do
+    local rel="${pom#$repo/}"
+    # Strip filename to get <group-path>/<artifact>/<version>
+    local dir="${rel%/*}"
+    local version="${dir##*/}"
+    local rest="${dir%/*}"
+    local artifact="${rest##*/}"
+    local group_path="${rest%/*}"
+    local group="${group_path//\//.}"
+    printf '%s\t%s:%s\t%s\t%s\n' "maven:local" "$group" "$artifact" "$version" "${pom%/*}"
+  done
+}
+
+# Walk Gradle artifact cache. Path shape:
+#   <cache>/<group>/<artifact>/<version>/<sha1>/<file>
+list_gradle_artifacts() {
+  local cache="$1"
+  [[ -d "$cache" ]] || return
+  # Each (group, artifact, version) directory contains one or more sha1-named
+  # subdirectories. We emit one row per (g,a,v).
+  find "$cache" -mindepth 3 -maxdepth 3 -type d 2>/dev/null | while IFS= read -r vdir; do
+    local rel="${vdir#$cache/}"
+    local version="${rel##*/}"
+    local rest="${rel%/*}"
+    local artifact="${rest##*/}"
+    local group="${rest%/*}"
+    printf '%s\t%s:%s\t%s\t%s\n' "gradle:cache" "$group" "$artifact" "$version" "$vdir"
+  done
+}
+
+# Convert TSV stream (source\tname\tversion\tlocation) to a chosen format.
+emit_artifacts() {
+  local mode="$1"
+  case "$mode" in
+    text)
+      awk -F'\t' '{ printf "  %-60s %-24s %s\n", $2, $3, $4 }'
+      ;;
+    csv)
+      awk -F'\t' 'BEGIN{OFS=","} {
+        # Quote fields containing comma/quote/newline
+        for (i=1; i<=NF; i++) {
+          if ($i ~ /[",\n]/) { gsub(/"/,"\"\"",$i); $i="\""$i"\"" }
+        }
+        print $1, "", $2, $3, $4
+      }'
+      ;;
+    json)
+      awk -F'\t' '{
+        gsub(/\\/,"\\\\",$1); gsub(/"/,"\\\"",$1)
+        gsub(/\\/,"\\\\",$2); gsub(/"/,"\\\"",$2)
+        gsub(/\\/,"\\\\",$3); gsub(/"/,"\\\"",$3)
+        gsub(/\\/,"\\\\",$4); gsub(/"/,"\\\"",$4)
+        printf "{\"source\":\"%s\",\"interpreter\":\"\",\"name\":\"%s\",\"version\":\"%s\",\"location\":\"%s\"}\n", $1, $2, $3, $4
+      }'
+      ;;
+  esac
+}
+
+# ---------- emit JDKs and tools -----------------------------------------------
+
+split_jdk() {
+  local entry="$1"
+  J_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  J_HOME="${rest%%|*}"; rest="${rest#*|}"
+  J_VERSION="${rest%%|*}"
+  J_VENDOR="${rest#*|}"
+}
+
+split_tool() {
+  local entry="$1"
+  T_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  T_NAME="${rest%%|*}"; rest="${rest#*|}"
+  T_VERSION="${rest%%|*}"
+  T_LOCATION="${rest#*|}"
+}
+
+emit_jdks_text() {
+  printf '\n=== JDK installations (%d) ===\n' "${#JDKS[@]}"
+  for entry in "${JDKS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_jdk "$entry"
+    printf '  %-32s %-12s %-24s %s\n' "$J_LABEL" "$J_VERSION" "$J_VENDOR" "$J_HOME"
+  done
+}
+
+emit_tools_text() {
+  printf '\n=== JVM CLI tools (%d) ===\n' "${#JVM_TOOLS[@]}"
+  if [[ ${#JVM_TOOLS[@]} -eq 0 ]]; then
+    printf '  (none — no SDKMAN, Homebrew JVM formulas, or coursier-installed apps detected)\n'
+    return
+  fi
+  for entry in "${JVM_TOOLS[@]}"; do
+    split_tool "$entry"
+    printf '  %-32s %-20s %-16s %s\n' "$T_LABEL" "$T_NAME" "$T_VERSION" "$T_LOCATION"
+  done
+}
+
+emit_jdks_csv()  { for e in "${JDKS[@]:-}";       do [[ -z "$e" ]] && continue; split_jdk  "$e"; printf '%s,%s,%s,%s,%s\n' "$J_LABEL" "$J_HOME" "jdk:$J_VENDOR" "$J_VERSION" "$J_HOME"; done; }
+emit_tools_csv() { for e in "${JVM_TOOLS[@]:-}";  do [[ -z "$e" ]] && continue; split_tool "$e"; printf '%s,%s,%s,%s,%s\n' "$T_LABEL" "$T_LOCATION" "$T_NAME" "$T_VERSION" "$T_LOCATION"; done; }
+
+emit_jdks_json() {
+  for e in "${JDKS[@]:-}"; do
+    [[ -z "$e" ]] && continue
+    split_jdk "$e"
+    printf '{"source":"%s","interpreter":"%s","name":"jdk:%s","version":"%s","location":"%s"}\n' \
+      "$J_LABEL" "$J_HOME" "$J_VENDOR" "$J_VERSION" "$J_HOME"
+  done
+}
+emit_tools_json() {
+  for e in "${JVM_TOOLS[@]:-}"; do
+    [[ -z "$e" ]] && continue
+    split_tool "$e"
+    printf '{"source":"%s","interpreter":"%s","name":"%s","version":"%s","location":"%s"}\n' \
+      "$T_LABEL" "$T_LOCATION" "$T_NAME" "$T_VERSION" "$T_LOCATION"
+  done
+}
+
+# ---------- run ---------------------------------------------------------------
+
+if [[ "$ONLY_INTERPRETERS" -eq 1 ]]; then
+  for entry in "${JDKS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_jdk "$entry"
+    printf '%-32s %-12s %-24s %s\n' "$J_LABEL" "$J_VERSION" "$J_VENDOR" "$J_HOME"
+  done
+  exit 0
+fi
+
+case "$FORMAT" in
+  text)
+    printf 'scan-java: %d JDK install(s), %d JVM CLI tool(s)\n' "${#JDKS[@]}" "${#JVM_TOOLS[@]}"
+    emit_jdks_text
+    [[ "$JDKS_ONLY" -eq 1 ]] && exit 0
+    emit_tools_text
+    if [[ "$INCLUDE_ARTIFACTS" -eq 1 ]]; then
+      maven_repo="${M2_REPO:-$HOME/.m2/repository}"
+      if [[ -d "$maven_repo" ]]; then
+        printf '\n=== Maven local repository — %s ===\n' "$maven_repo"
+        list_maven_artifacts "$maven_repo" | sort | emit_artifacts text
+      fi
+      gradle_cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+      if [[ -d "$gradle_cache" ]]; then
+        printf '\n=== Gradle artifact cache — %s ===\n' "$gradle_cache"
+        list_gradle_artifacts "$gradle_cache" | sort | emit_artifacts text
+      fi
+    fi
+    ;;
+  csv)
+    printf 'source,interpreter,name,version,location\n'
+    emit_jdks_csv
+    [[ "$JDKS_ONLY" -eq 1 ]] && exit 0
+    emit_tools_csv
+    if [[ "$INCLUDE_ARTIFACTS" -eq 1 ]]; then
+      [[ -d "${M2_REPO:-$HOME/.m2/repository}" ]] && \
+        list_maven_artifacts "${M2_REPO:-$HOME/.m2/repository}" | emit_artifacts csv
+      gradle_cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+      [[ -d "$gradle_cache" ]] && list_gradle_artifacts "$gradle_cache" | emit_artifacts csv
+    fi
+    ;;
+  json)
+    {
+      emit_jdks_json
+      [[ "$JDKS_ONLY" -eq 1 ]] || emit_tools_json
+      if [[ "$INCLUDE_ARTIFACTS" -eq 1 && "$JDKS_ONLY" -eq 0 ]]; then
+        [[ -d "${M2_REPO:-$HOME/.m2/repository}" ]] && \
+          list_maven_artifacts "${M2_REPO:-$HOME/.m2/repository}" | emit_artifacts json
+        gradle_cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"
+        [[ -d "$gradle_cache" ]] && list_gradle_artifacts "$gradle_cache" | emit_artifacts json
+      fi
+    } | awk 'BEGIN{print "["; first=1}
+             NF { if (!first) print ","; printf "  %s", $0; first=0 }
+             END{ print "\n]" }'
+    ;;
+esac

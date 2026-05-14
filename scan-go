@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# scan-go — discover every Go installation on this machine and list every
+# globally installed Go binary (via `go install`) and cached module with name,
+# module path, version, and on-disk location.
+#
+# Go has three parallel global surfaces, mirrored here:
+#   1. Go installations — /usr/local/go (official tarball), Homebrew go/go@*,
+#                         asdf golang, gvm, ~/sdk/go<version> (via
+#                         `go install golang.org/dl/go<version>@latest`)
+#   2. GOBIN binaries   — $GOBIN or $GOPATH/bin, parsed with `go version -m`
+#                         to recover the source module path and version
+#   3. Module cache     — $GOMODCACHE (typically $GOPATH/pkg/mod), walked for
+#                         <module-path>@<version> directories
+#
+# Usage:
+#   ./scan-go                # human-readable, all three surfaces
+#   ./scan-go --no-artifacts # skip the module-cache walk
+#   ./scan-go --installs-only# only Go installations, no binaries/cache
+#   ./scan-go --csv          # source,interpreter,name,version,location
+#   ./scan-go --json         # JSON array, one record per item
+#   ./scan-go --interpreters # only list discovered Go installs, no packages
+#   ./scan-go --help
+
+set -u
+
+FORMAT="text"
+ONLY_INTERPRETERS=0
+INCLUDE_ARTIFACTS=1
+INSTALLS_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --csv) FORMAT="csv" ;;
+    --json) FORMAT="json" ;;
+    --interpreters|--list) ONLY_INTERPRETERS=1 ;;
+    --no-artifacts) INCLUDE_ARTIFACTS=0 ;;
+    --installs-only) INSTALLS_ONLY=1; INCLUDE_ARTIFACTS=0 ;;
+    -h|--help)
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      printf 'scan-go: unknown flag: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# ---------- Go install discovery ---------------------------------------------
+
+# Each entry: "<source-label>|<go-binary-path>|<version>|<goroot>"
+GOS=()
+
+probe_go_version() {
+  local go_bin="$1"
+  [[ -x "$go_bin" ]] || return
+  "$go_bin" version 2>/dev/null | awk '{print $3}'  # e.g. "go1.23.4"
+}
+
+probe_go_root() {
+  local go_bin="$1"
+  [[ -x "$go_bin" ]] || return
+  "$go_bin" env GOROOT 2>/dev/null
+}
+
+add_go() {
+  local label="$1" path="$2"
+  [[ -z "$path" || ! -x "$path" ]] && return
+  local resolved
+  resolved="$(cd "$(dirname "$path")" 2>/dev/null && pwd -P)/$(basename "$path")"
+  local entry
+  for entry in "${GOS[@]:-}"; do
+    local existing="${entry#*|}"
+    existing="${existing%%|*}"
+    [[ "$existing" == "$resolved" ]] && return
+  done
+  local version goroot
+  version="$(probe_go_version "$resolved")"
+  goroot="$(probe_go_root "$resolved")"
+  [[ -z "$version" ]] && version="?"
+  [[ -z "$goroot"  ]] && goroot="?"
+  GOS+=("${label}|${resolved}|${version}|${goroot}")
+}
+
+# 1. PATH-resolved
+add_go "path:go" "$(command -v go 2>/dev/null || true)"
+
+# 2. Official tarball install
+[[ -x "/usr/local/go/bin/go" ]] && add_go "system:tarball" "/usr/local/go/bin/go"
+
+# 3. Homebrew (`go` formula + versioned `go@*` formulas)
+for prefix in /opt/homebrew /usr/local; do
+  for bin in "$prefix"/bin/go "$prefix"/opt/go/bin/go "$prefix"/opt/go@*/bin/go; do
+    [[ -x "$bin" ]] && add_go "homebrew" "$bin"
+  done
+done
+
+# 4. asdf golang (installs at installs/golang/<version>/go/bin/go)
+ASDF_DATA_DIR="${ASDF_DATA_DIR:-$HOME/.asdf}"
+if [[ -d "$ASDF_DATA_DIR/installs/golang" ]]; then
+  for bin in "$ASDF_DATA_DIR"/installs/golang/*/go/bin/go; do
+    [[ -x "$bin" ]] || continue
+    ver="$(basename "$(dirname "$(dirname "$(dirname "$bin")")")")"
+    add_go "asdf:${ver}" "$bin"
+  done
+fi
+
+# 5. gvm
+if [[ -d "$HOME/.gvm/gos" ]]; then
+  for bin in "$HOME"/.gvm/gos/*/bin/go; do
+    [[ -x "$bin" ]] || continue
+    ver="$(basename "$(dirname "$(dirname "$bin")")")"
+    add_go "gvm:${ver}" "$bin"
+  done
+fi
+
+# 6. ~/sdk/go<version>/bin/go (created by `go install golang.org/dl/go<X>@latest && go<X> download`)
+if [[ -d "$HOME/sdk" ]]; then
+  for bin in "$HOME"/sdk/go*/bin/go; do
+    [[ -x "$bin" ]] || continue
+    ver="$(basename "$(dirname "$(dirname "$bin")")")"
+    add_go "go-dl:${ver}" "$bin"
+  done
+fi
+
+# Pick a reference Go for env lookups; prefer PATH-resolved if present
+REF_GO=""
+if [[ ${#GOS[@]} -gt 0 ]]; then
+  first="${GOS[0]}"
+  rest="${first#*|}"
+  REF_GO="${rest%%|*}"
+fi
+
+# ---------- GOBIN binary inventory --------------------------------------------
+
+# Use `go version -m <binary>` which embeds:
+#   <path>: go<version>
+#   	path	<module-path-where-binary-was-built>
+#   	mod	<module-path>	<version>	<hash>
+#   	...
+# We extract module path + version per binary.
+list_gobin_binaries() {
+  local gobin="$1"
+  [[ -z "$gobin" || ! -d "$gobin" || -z "$REF_GO" ]] && return
+  local f
+  for f in "$gobin"/*; do
+    [[ -f "$f" && -x "$f" ]] || continue
+    # Skip the dl/go<version> launchers themselves — they're really Go installs
+    case "$(basename "$f")" in
+      go1.*|go) continue ;;
+    esac
+    "$REF_GO" version -m "$f" 2>/dev/null | awk -v binpath="$f" -v binname="$(basename "$f")" '
+      NR==1 {
+        # First line: "<path>: go<version>"
+        gobuild = $NF
+      }
+      $1=="mod" {
+        # "	mod	<module>	<version>	<hash>"
+        modpath = $2
+        modver  = $3
+        printf "gobin:install\t%s\t%s\t%s\n", modpath, modver, binpath
+        found = 1
+        exit
+      }
+      END {
+        if (!found) {
+          printf "gobin:install\t%s\t(no-mod)\t%s\n", binname, binpath
+        }
+      }'
+  done
+}
+
+# ---------- module cache walk -------------------------------------------------
+
+# $GOMODCACHE structure:
+#   $GOMODCACHE/cache/         <-- download cache (ignore)
+#   $GOMODCACHE/<module-path-as-dirs>/<basename>@<version>/   <-- extracted source
+# Module path can have ! escapes for uppercase letters; we report the on-disk
+# path so the user sees the canonical form.
+list_module_cache() {
+  local cache="$1"
+  [[ -z "$cache" || ! -d "$cache" ]] && return
+  find "$cache" -type d -name '*@*' 2>/dev/null | while IFS= read -r dir; do
+    case "$dir" in
+      "$cache"/cache/*) continue ;;
+      */cache/download/*) continue ;;
+    esac
+    local rel="${dir#$cache/}"
+    local last="${rel##*/}"
+    local rest="${rel%/*}"
+    local version="${last#*@}"
+    local basename_part="${last%@*}"
+    local module
+    if [[ "$rest" == "$last" ]]; then
+      module="$basename_part"
+    else
+      module="$rest/$basename_part"
+    fi
+    printf 'gomodcache\t%s\t%s\t%s\n' "$module" "$version" "$dir"
+  done
+}
+
+# ---------- format emitters ---------------------------------------------------
+
+emit_artifacts() {
+  local mode="$1"
+  case "$mode" in
+    text)
+      awk -F'\t' '{ printf "  %-60s %-22s %s\n", $2, $3, $4 }'
+      ;;
+    csv)
+      awk -F'\t' 'BEGIN{OFS=","} {
+        for (i=1; i<=NF; i++) {
+          if ($i ~ /[",\n]/) { gsub(/"/,"\"\"",$i); $i="\""$i"\"" }
+        }
+        print $1, "", $2, $3, $4
+      }'
+      ;;
+    json)
+      awk -F'\t' '{
+        for (i=1;i<=NF;i++) { gsub(/\\/,"\\\\",$i); gsub(/"/,"\\\"",$i) }
+        printf "{\"source\":\"%s\",\"interpreter\":\"\",\"name\":\"%s\",\"version\":\"%s\",\"location\":\"%s\"}\n", $1, $2, $3, $4
+      }'
+      ;;
+  esac
+}
+
+# ---------- Go-install emitters ----------------------------------------------
+
+split_go() {
+  local entry="$1"
+  G_LABEL="${entry%%|*}"
+  local rest="${entry#*|}"
+  G_PATH="${rest%%|*}"; rest="${rest#*|}"
+  G_VERSION="${rest%%|*}"
+  G_GOROOT="${rest#*|}"
+}
+
+emit_gos_text() {
+  printf '\n=== Go installations (%d) ===\n' "${#GOS[@]}"
+  for entry in "${GOS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_go "$entry"
+    printf '  %-24s %-12s %-44s %s\n' "$G_LABEL" "$G_VERSION" "$G_GOROOT" "$G_PATH"
+  done
+}
+
+emit_gos_csv() {
+  for entry in "${GOS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_go "$entry"
+    printf '%s,%s,go:%s,%s,%s\n' "$G_LABEL" "$G_PATH" "$G_GOROOT" "$G_VERSION" "$G_PATH"
+  done
+}
+
+emit_gos_json() {
+  for entry in "${GOS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_go "$entry"
+    printf '{"source":"%s","interpreter":"%s","name":"go:%s","version":"%s","location":"%s"}\n' \
+      "$G_LABEL" "$G_PATH" "$G_GOROOT" "$G_VERSION" "$G_PATH"
+  done
+}
+
+# ---------- env lookups -------------------------------------------------------
+
+resolve_env() {
+  # Use the reference Go to resolve env, fall back to defaults
+  local key="$1" fallback="$2"
+  local val=""
+  if [[ -n "$REF_GO" ]]; then
+    val="$("$REF_GO" env "$key" 2>/dev/null)"
+  fi
+  [[ -z "$val" ]] && val="$fallback"
+  printf '%s' "$val"
+}
+
+GOPATH_DIR="$(resolve_env GOPATH "$HOME/go")"
+GOBIN_DIR="$(resolve_env GOBIN "$GOPATH_DIR/bin")"
+GOMODCACHE_DIR="$(resolve_env GOMODCACHE "$GOPATH_DIR/pkg/mod")"
+
+# ---------- run ---------------------------------------------------------------
+
+if [[ "$ONLY_INTERPRETERS" -eq 1 ]]; then
+  for entry in "${GOS[@]:-}"; do
+    [[ -z "$entry" ]] && continue
+    split_go "$entry"
+    printf '%-24s %-12s %-44s %s\n' "$G_LABEL" "$G_VERSION" "$G_GOROOT" "$G_PATH"
+  done
+  exit 0
+fi
+
+case "$FORMAT" in
+  text)
+    printf 'scan-go: %d Go install(s); GOPATH=%s GOBIN=%s\n' \
+      "${#GOS[@]}" "$GOPATH_DIR" "$GOBIN_DIR"
+    emit_gos_text
+    [[ "$INSTALLS_ONLY" -eq 1 ]] && exit 0
+    if [[ -d "$GOBIN_DIR" ]]; then
+      printf '\n=== GOBIN binaries (go install) — %s ===\n' "$GOBIN_DIR"
+      list_gobin_binaries "$GOBIN_DIR" | sort | emit_artifacts text
+    fi
+    if [[ "$INCLUDE_ARTIFACTS" -eq 1 && -d "$GOMODCACHE_DIR" ]]; then
+      printf '\n=== Go module cache — %s ===\n' "$GOMODCACHE_DIR"
+      list_module_cache "$GOMODCACHE_DIR" | sort | emit_artifacts text
+    fi
+    ;;
+  csv)
+    printf 'source,interpreter,name,version,location\n'
+    emit_gos_csv
+    [[ "$INSTALLS_ONLY" -eq 1 ]] && exit 0
+    [[ -d "$GOBIN_DIR" ]] && list_gobin_binaries "$GOBIN_DIR" | emit_artifacts csv
+    [[ "$INCLUDE_ARTIFACTS" -eq 1 && -d "$GOMODCACHE_DIR" ]] && \
+      list_module_cache "$GOMODCACHE_DIR" | emit_artifacts csv
+    ;;
+  json)
+    {
+      emit_gos_json
+      if [[ "$INSTALLS_ONLY" -eq 0 ]]; then
+        [[ -d "$GOBIN_DIR" ]] && list_gobin_binaries "$GOBIN_DIR" | emit_artifacts json
+        [[ "$INCLUDE_ARTIFACTS" -eq 1 && -d "$GOMODCACHE_DIR" ]] && \
+          list_module_cache "$GOMODCACHE_DIR" | emit_artifacts json
+      fi
+    } | awk 'BEGIN{print "["; first=1}
+             NF { if (!first) print ","; printf "  %s", $0; first=0 }
+             END{ print "\n]" }'
+    ;;
+esac
